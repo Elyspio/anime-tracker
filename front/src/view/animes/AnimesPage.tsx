@@ -74,7 +74,7 @@ interface Props {
 }
 
 export function AnimesPage({ year, season }: Props) {
-	const { data, isPending, error } = useAnimes(year, season);
+	const { data, dataUpdatedAt, isPending, error } = useAnimes(year, season);
 	const [viewMode, setViewMode] = useViewMode();
 	const { filters, setFilters, resetFilters } = useLayoutContext();
 	const { title, status, genres, studio, range, sort, formats, adult, dub } = filters;
@@ -100,8 +100,8 @@ export function AnimesPage({ year, season }: Props) {
 
 	const activeFilters = countActiveFilters(filters);
 
-	// Pin the countdown time and the empty list until the season data changes.
-	const { animes, now } = useMemo(() => ({ animes: data ?? [], now: new Date() }), [data]);
+	// Use the last successful query timestamp so the countdown stays stable across renders.
+	const { animes, now } = useMemo(() => ({ animes: data ?? [], now: new Date(dataUpdatedAt) }), [data, dataUpdatedAt]);
 	const availableGenres = useMemo(() => collectGenres(animes), [animes]);
 	const availableStudios = useMemo(() => collectStudios(animes), [animes]);
 	const visible = useMemo(
