@@ -52,15 +52,12 @@ public class AnimeService(
 		await using var gate = await distributedLock.Acquire($"queue:{RefreshKind.Season}:{date.Year}-{date.Season}", cancellationToken: cancellationToken);
 
 		// A dub sync of the season may still be going. It does not block a refresh, which is what feeds it.
-		var active = await refreshRunRepository.GetActive(date, RefreshKind.Season, cancellationToken);
+		var run = await refreshRunRepository.GetLive(hangfireJobAdapter, date, RefreshKind.Season, timeProvider.GetUtcNow(), cancellationToken);
 
-		if (active is not null) return new RefreshQueueResult(true, RefreshRunAssembler.Convert(active));
+		if (run is { JobId: not null }) return new RefreshQueueResult(true, RefreshRunAssembler.Convert(run));
 
-		// Ours, not Hangfire's: reading the scheduler's job id inside the job would mean a Hangfire
-		// type in this project, which knows nothing about how jobs are stored and should not start.
-		var runId = Guid.NewGuid();
-
-		var run = await refreshRunRepository.Queue(runId, date, RefreshKind.Season, timeProvider.GetUtcNow(), cancellationToken);
+		run ??= await refreshRunRepository.Queue(Guid.NewGuid(), date, RefreshKind.Season, timeProvider.GetUtcNow(), cancellationToken);
+		var runId = run.RunId;
 
 		var jobId = hangfireJobAdapter.Enqueue<AnimeRefreshJob>(job => job.RefreshSeason(date.Year, date.Season, runId));
 
@@ -98,7 +95,11 @@ public class AnimeService(
 	{
 		using var _ = logger.Trace($"{Log.F(date)} {Log.F(runId)}");
 
-		await refreshRunRepository.Begin(runId, date, RefreshKind.Season, timeProvider.GetUtcNow(), cancellationToken);
+		if (!await refreshRunRepository.Begin(runId, hangfireJobAdapter.CurrentJobId, timeProvider.GetUtcNow(), cancellationToken))
+		{
+			logger.LogWarning("The run {RunId} of {Date} is closed or done by another job, nothing to do", runId, date);
+			return;
+		}
 
 		try
 		{

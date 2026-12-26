@@ -56,7 +56,7 @@ builder.Services.AddCors(options => options.AddPolicy(corsPolicy, policy =>
 
 var app = builder.Build();
 
-
+app.UseStoppingRequestTimeout();
 app.UseDefaultFiles();
 app.UseStaticFiles();
 

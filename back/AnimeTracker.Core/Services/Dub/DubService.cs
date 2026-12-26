@@ -54,10 +54,12 @@ public class DubService(
 		// A sync still queued reads the season when it starts, so it will see what was just stored. One
 		// already running will not, and the next night's catches up: a second sync alongside it would
 		// only ask the platforms everything twice.
-		if (await refreshRunRepository.GetActive(date, RefreshKind.Dub, cancellationToken) is not null) return null;
+		var run = await refreshRunRepository.GetLive(hangfireJobAdapter, date, RefreshKind.Dub, timeProvider.GetUtcNow(), cancellationToken);
 
-		var runId = Guid.NewGuid();
-		var run = await refreshRunRepository.Queue(runId, date, RefreshKind.Dub, timeProvider.GetUtcNow(), cancellationToken);
+		if (run is { JobId: not null }) return null;
+
+		run ??= await refreshRunRepository.Queue(Guid.NewGuid(), date, RefreshKind.Dub, timeProvider.GetUtcNow(), cancellationToken);
+		var runId = run.RunId;
 
 		try
 		{
@@ -83,7 +85,11 @@ public class DubService(
 	{
 		using var trace = logger.Trace($"{Log.F(date)} {Log.F(runId)}");
 
-		await refreshRunRepository.Begin(runId, date, RefreshKind.Dub, timeProvider.GetUtcNow(), cancellationToken);
+		if (!await refreshRunRepository.Begin(runId, hangfireJobAdapter.CurrentJobId, timeProvider.GetUtcNow(), cancellationToken))
+		{
+			logger.LogWarning("The dub run {RunId} of {Date} is closed or done by another job, nothing to do", runId, date);
+			return;
+		}
 
 		try
 		{

@@ -106,6 +106,8 @@ These are the properties the design rests on. Changing them is a product decisio
   carrying that run.
 - **A run whose instance died is resumed, under the same run**, by another instance: Hangfire hands it the
   job. That is not a retry, a run that failed stays failed. `Interrupted` is for the run whose job is gone.
+- **A run belongs to one job**, the first to begin it (`RefreshRun.JobId`). A run found without a job is
+  queued again under the same id, so two jobs can exist for it: the one refused by `Begin` does nothing.
 - **No automatic retry.** `GlobalJobFilters` sets `AutomaticRetry` to zero attempts. A refresh is
   idempotent and cheap to trigger again by hand; ten silent replays of a failing job are not
   something anyone asked for.
@@ -211,6 +213,11 @@ These are the properties the design rests on. Changing them is a product decisio
 - `IDistributedLock` (`MongoDistributedLock`, collection `locks`) is what replaces a `SemaphoreSlim` as
   soon as two instances matter: queuing a run, fetching a studio, and the pace of each dub platform. It
   expires 30 seconds after its holder died.
+- Both MongoDB clients (the application's and Hangfire's) set a **10 second socket timeout**, unless the
+  connection string has its own. Without it, when an instance and the MongoDB primary vanish together,
+  the survivor waits on dead connections and never takes the jobs over.
+- **A stop has to fit in the 30 seconds Kubernetes gives**: 5 for the requests still going, 5 for the
+  jobs, 13 at worst for the telemetry to flush. AniList's rate limit alone would hold it for minutes.
 - Hangfire nonetheless uses `CheckQueuedJobsStrategy.TailNotificationsCollection` rather than its
   default change-stream watcher. Both are instant; this one costs the app no dependency on the
   deployment's topology, so pointing it at a standalone MongoDB stays a supported configuration.

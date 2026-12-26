@@ -13,15 +13,16 @@ public interface IRefreshRunRepository
 	/// <summary>Records a run accepted by the API, before any worker has picked it up.</summary>
 	Task<RefreshRunEntity> Queue(Guid runId, AnimeDate date, RefreshKind kind, DateTimeOffset now, CancellationToken cancellationToken = default);
 
-	/// <summary>Records which scheduled job does the run.</summary>
+	/// <summary>Records which scheduled job does the run, unless one is already recorded.</summary>
 	Task SetJob(Guid runId, string jobId, CancellationToken cancellationToken = default);
 
 	/// <summary>
 	///     Marks the run as running, or running again: a job whose instance stopped is handed to another
-	///     one under the same run. Upserts, because the daily recurring job starts its own run without
-	///     ever passing through the API.
+	///     one under the same run. False when the run belongs to another job, or was closed before any job
+	///     started it: whoever asks must then leave it alone. A run can be queued twice, when an instance
+	///     dies between queuing the job and recording its id; this is what makes it run once.
 	/// </summary>
-	Task Begin(Guid runId, AnimeDate date, RefreshKind kind, DateTimeOffset now, CancellationToken cancellationToken = default);
+	Task<bool> Begin(Guid runId, string jobId, DateTimeOffset now, CancellationToken cancellationToken = default);
 
 	/// <summary>A sign of life from a run that takes minutes, with what it has done so far.</summary>
 	Task Progress(Guid runId, int total, DateTimeOffset now, CancellationToken cancellationToken = default);

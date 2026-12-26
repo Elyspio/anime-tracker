@@ -38,4 +38,15 @@ public sealed class MongoFixture : IAsyncLifetime
 			AuthenticationSource = "admin"
 		}.ToString();
 	}
+
+	/// <summary>The same database, behind a proxy that can go silent like a machine that lost its power.</summary>
+	public static (FlakyTcpProxy Proxy, string ConnectionString) Through(string connectionString)
+	{
+		var url = new MongoUrlBuilder(connectionString);
+		var proxy = new FlakyTcpProxy(url.Server.Host, url.Server.Port);
+		url.Server = new MongoServerAddress("127.0.0.1", proxy.Port);
+		url.DirectConnection = true;
+
+		return (proxy, url.ToString());
+	}
 }

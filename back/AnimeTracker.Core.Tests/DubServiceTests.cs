@@ -47,6 +47,8 @@ public class DubServiceTests
 
 	public DubServiceTests()
 	{
+		_jobs.CurrentJobId.Returns("job-1");
+		_runs.Begin(Arg.Any<Guid>(), "job-1", Arg.Any<DateTimeOffset>(), Arg.Any<CancellationToken>()).Returns(true);
 		_overrides.GetBySourceIds(Arg.Any<IReadOnlyCollection<int>>(), Arg.Any<CancellationToken>()).Returns([]);
 		_matches.GetBySeason(Summer2026, Arg.Any<CancellationToken>()).Returns([]);
 		_crunchyroll.Search(Arg.Any<string>(), Arg.Any<CancellationToken>()).Returns([]);
@@ -136,7 +138,7 @@ public class DubServiceTests
 		};
 	}
 
-	private static RefreshRunEntity Run(Guid runId, RefreshStatus status)
+	private static RefreshRunEntity Run(Guid runId, RefreshStatus status, string? jobId = null)
 	{
 		return new RefreshRunEntity
 		{
@@ -149,7 +151,8 @@ public class DubServiceTests
 			StartedAt = Now,
 			UpdatedAt = Now,
 			FinishedAt = null,
-			Error = null
+			Error = null,
+			JobId = jobId
 		};
 	}
 
@@ -176,11 +179,37 @@ public class DubServiceTests
 	[Fact]
 	public async Task Queues_nothing_while_a_dub_sync_of_the_season_is_in_flight()
 	{
-		_runs.GetActive(Summer2026, RefreshKind.Dub, Arg.Any<CancellationToken>()).Returns(Run(Guid.NewGuid(), RefreshStatus.Running));
+		_runs.GetActive(Summer2026, RefreshKind.Dub, Arg.Any<CancellationToken>()).Returns(Run(Guid.NewGuid(), RefreshStatus.Running, "job-0"));
+		_jobs.IsPending("job-0").Returns(true);
 
 		(await Service().QueueSync(Summer2026, TestContext.Current.CancellationToken)).ShouldBeNull();
 
 		_jobs.DidNotReceive().Enqueue(Arg.Any<Expression<Func<DubSyncJob, Task>>>());
+	}
+
+	[Fact]
+	public async Task Queues_again_the_dub_run_of_an_instance_that_died_before_handing_it_to_the_scheduler()
+	{
+		var orphan = Run(Guid.NewGuid(), RefreshStatus.Queued);
+		_runs.GetActive(Summer2026, RefreshKind.Dub, Arg.Any<CancellationToken>()).Returns(orphan);
+		_jobs.Enqueue(Arg.Any<Expression<Func<DubSyncJob, Task>>>()).Returns("job-2");
+
+		(await Service().QueueSync(Summer2026, TestContext.Current.CancellationToken))!.RunId.ShouldBe(orphan.RunId);
+
+		await _runs.Received(1).SetJob(orphan.RunId, "job-2", Arg.Any<CancellationToken>());
+		await _runs.DidNotReceiveWithAnyArgs().Queue(default, default!, default, default, TestContext.Current.CancellationToken);
+	}
+
+	[Fact]
+	public async Task Leaves_a_dub_run_done_by_another_job_alone()
+	{
+		var runId = Guid.NewGuid();
+		_runs.Begin(runId, "job-1", Now, Arg.Any<CancellationToken>()).Returns(false);
+
+		await Service().Sync(Summer2026, runId, TestContext.Current.CancellationToken);
+
+		await _animes.DidNotReceiveWithAnyArgs().GetBySeason(default!, TestContext.Current.CancellationToken);
+		await _runs.DidNotReceiveWithAnyArgs().Finish(default, default, default, default, default, TestContext.Current.CancellationToken);
 	}
 
 	[Fact]
@@ -435,7 +464,7 @@ public class DubServiceTests
 
 		Received.InOrder(() =>
 		{
-			_runs.Begin(runId, Summer2026, RefreshKind.Dub, Now, Arg.Any<CancellationToken>());
+			_runs.Begin(runId, "job-1", Now, Arg.Any<CancellationToken>());
 			_runs.Finish(runId, RefreshStatus.Succeeded, 1, null, Now, Arg.Any<CancellationToken>());
 		});
 		await _runs.Received(2).Progress(runId, Arg.Any<int>(), Now, Arg.Any<CancellationToken>());
@@ -478,7 +507,7 @@ public class DubServiceTests
 
 		await Should.ThrowAsync<OperationCanceledException>(() => Service().Sync(Summer2026, runId, stopping.Token));
 
-		await _runs.Received(1).Begin(runId, Summer2026, RefreshKind.Dub, Now, Arg.Any<CancellationToken>());
+		await _runs.Received(1).Begin(runId, "job-1", Now, Arg.Any<CancellationToken>());
 		await _runs.DidNotReceiveWithAnyArgs().Finish(default, default, default, default, default, TestContext.Current.CancellationToken);
 	}
 

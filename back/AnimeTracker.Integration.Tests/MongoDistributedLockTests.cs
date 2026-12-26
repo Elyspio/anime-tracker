@@ -14,9 +14,9 @@ public class MongoDistributedLockTests(MongoFixture mongo)
 
 	private static CancellationToken Cancellation => TestContext.Current.CancellationToken;
 
-	private MongoDistributedLock Instance(TimeSpan? ttl = null, TimeSpan? renew = null)
+	private MongoDistributedLock Instance(TimeSpan? ttl = null, TimeSpan? renew = null, string? connectionString = null)
 	{
-		var url = MongoUrl.Create(_connectionString);
+		var url = MongoUrl.Create(connectionString ?? _connectionString);
 
 		return new MongoDistributedLock(new MongoClient(url).GetDatabase(url.DatabaseName), NullLogger<MongoDistributedLock>.Instance)
 		{
@@ -77,6 +77,51 @@ public class MongoDistributedLockTests(MongoFixture mongo)
 		await Instance(TimeSpan.FromSeconds(1), TimeSpan.FromHours(1)).Acquire("a", cancellationToken: Cancellation);
 
 		await using var takenOver = await Instance().Acquire("a", cancellationToken: Cancellation).WaitAsync(TimeSpan.FromSeconds(5), Cancellation);
+	}
+
+	[Fact]
+	public async Task Is_acquired_even_when_the_answer_never_comes()
+	{
+		var (proxy, connectionString) = MongoFixture.Through(_connectionString);
+		await using var _ = proxy;
+		var instance = Instance(renew: TimeSpan.FromSeconds(1), connectionString: connectionString);
+		await (await instance.Acquire("warm-up", cancellationToken: Cancellation)).DisposeAsync();
+
+		// Granted by MongoDB, unknown to the one who asked: asking again must not wait for its own lock.
+		proxy.LoseTheNextReplyTo("findAndModify");
+		await using var held = await instance.Acquire("a", cancellationToken: Cancellation).WaitAsync(TimeSpan.FromSeconds(10), Cancellation);
+	}
+
+	[Fact]
+	public async Task Is_kept_when_the_answer_to_a_renewal_never_comes()
+	{
+		var (proxy, connectionString) = MongoFixture.Through(_connectionString);
+		await using var _ = proxy;
+		await using var held = await Instance(TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(1), connectionString).Acquire("a", cancellationToken: Cancellation);
+
+		proxy.FreezeOpenConnections();
+		var waiting = Instance().Acquire("a", cancellationToken: Cancellation);
+		await Task.Delay(TimeSpan.FromSeconds(6), Cancellation);
+		waiting.IsCompleted.ShouldBeFalse();
+
+		await held.DisposeAsync();
+		await (await waiting).DisposeAsync();
+	}
+
+	[Fact]
+	public async Task A_cancelled_claim_leaves_nothing_behind()
+	{
+		var (proxy, connectionString) = MongoFixture.Through(_connectionString);
+		await using var _ = proxy;
+		var instance = Instance(connectionString: connectionString);
+		await (await instance.Acquire("warm-up", cancellationToken: Cancellation)).DisposeAsync();
+
+		proxy.LoseTheNextReplyTo("findAndModify");
+		using var caller = CancellationTokenSource.CreateLinkedTokenSource(Cancellation);
+		caller.CancelAfter(TimeSpan.FromSeconds(1));
+		await Should.ThrowAsync<OperationCanceledException>(() => instance.Acquire("a", cancellationToken: caller.Token));
+
+		await using var next = await Instance().Acquire("a", cancellationToken: Cancellation).WaitAsync(TimeSpan.FromSeconds(3), Cancellation);
 	}
 
 	[Fact]

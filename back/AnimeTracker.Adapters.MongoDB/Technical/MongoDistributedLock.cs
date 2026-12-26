@@ -17,6 +17,9 @@ internal sealed class MongoDistributedLock(IMongoDatabase database, ILogger<Mong
 {
 	private const int DuplicateKey = 11000;
 
+	/// <summary>A release that cannot reach MongoDB must not hold up a shutdown: the lock expires anyway.</summary>
+	private static readonly TimeSpan ReleaseTimeout = TimeSpan.FromSeconds(3);
+
 	private readonly IMongoCollection<BsonDocument> _locks = database.GetCollection<BsonDocument>("locks");
 
 	private readonly ConcurrentDictionary<string, SemaphoreSlim> _local = new();
@@ -35,28 +38,58 @@ internal sealed class MongoDistributedLock(IMongoDatabase database, ILogger<Mong
 		var local = _local.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
 		await local.WaitAsync(cancellationToken);
 
+		var owner = $"{Environment.MachineName}/{Guid.NewGuid():N}";
+		// True from the moment a claim is sent until its answer: MongoDB may have granted it meanwhile.
+		var unanswered = false;
+
 		try
 		{
-			var owner = $"{Environment.MachineName}/{Guid.NewGuid():N}";
-
-			while (await Claim(name, owner, cancellationToken) is { } remaining)
+			while (true)
+			{
 				// Woken right when the lock expires, as after a cooldown: polling on a fixed step would
 				// always lose the race against the instance that has just released it.
-				await Task.Delay(remaining < PollInterval ? remaining : PollInterval, cancellationToken);
+				var wait = PollInterval;
 
-			return new Lease(this, name, owner, cooldown, local, logger);
+				// A primary that vanished with its machine never answers. The next attempt goes to its successor.
+				using var attempt = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+				attempt.CancelAfter(RenewInterval);
+
+				try
+				{
+					unanswered = true;
+					var remaining = await Claim(name, owner, attempt.Token);
+					unanswered = false;
+
+					if (remaining is null) return new Lease(this, name, owner, cooldown, local, logger);
+					if (remaining < wait) wait = remaining.Value;
+				}
+				catch (Exception exception) when (attempt.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+				{
+					logger.LogWarning(exception, "MongoDB did not answer the claim of the lock {Lock}, trying again", name);
+				}
+
+				await Task.Delay(wait, cancellationToken);
+			}
 		}
 		catch
 		{
+			if (unanswered) await Release(name, owner, TimeSpan.Zero);
 			local.Release();
 			throw;
 		}
 	}
 
-	/// <summary>Null once the lock is ours, else how long until it expires. One round trip either way.</summary>
+	/// <summary>
+	///     Null once the lock is ours, else how long until it expires. One round trip either way. A claim
+	///     granted whose answer was lost is recognised by its owner, and its expiry starts over.
+	/// </summary>
 	private async Task<TimeSpan?> Claim(string name, string owner, CancellationToken cancellationToken)
 	{
-		var free = new BsonDocument("$lte", new BsonArray { new BsonDocument("$ifNull", new BsonArray { "$expiresAt", "$$NOW" }), "$$NOW" });
+		var free = new BsonDocument("$or", new BsonArray
+		{
+			new BsonDocument("$lte", new BsonArray { new BsonDocument("$ifNull", new BsonArray { "$expiresAt", "$$NOW" }), "$$NOW" }),
+			new BsonDocument("$eq", new BsonArray { "$owner", new BsonDocument("$literal", owner) })
+		});
 
 		var claim = new BsonDocument("$set", new BsonDocument
 		{
@@ -87,10 +120,19 @@ internal sealed class MongoDistributedLock(IMongoDatabase database, ILogger<Mong
 		return (await _locks.UpdateOneAsync(Owned(name, owner), Expire(owner, Ttl), cancellationToken: cancellationToken)).MatchedCount == 1;
 	}
 
+	/// <summary>Best effort: what the lock protected is done, and it expires on its own.</summary>
 	private async Task Release(string name, string owner, TimeSpan cooldown)
 	{
-		if (cooldown > TimeSpan.Zero) await _locks.UpdateOneAsync(Owned(name, owner), Expire("", cooldown));
-		else await _locks.DeleteOneAsync(Owned(name, owner));
+		try
+		{
+			using var timeout = new CancellationTokenSource(ReleaseTimeout);
+			if (cooldown > TimeSpan.Zero) await _locks.UpdateOneAsync(Owned(name, owner), Expire("", cooldown), cancellationToken: timeout.Token);
+			else await _locks.DeleteOneAsync(Owned(name, owner), timeout.Token);
+		}
+		catch (Exception exception)
+		{
+			logger.LogWarning(exception, "Could not release the lock {Lock}", name);
+		}
 	}
 
 	private static BsonDocument Owned(string name, string owner)
@@ -154,30 +196,28 @@ internal sealed class MongoDistributedLock(IMongoDatabase database, ILogger<Mong
 			await _disposed.CancelAsync();
 			await _renewal;
 
-			try
-			{
-				await _locks.Release(_name, _owner, _cooldown);
-			}
-			catch (Exception exception)
-			{
-				// What it protected is done, and it expires on its own.
-				_logger.LogWarning(exception, "Could not release the lock {Lock}", _name);
-			}
-			finally
-			{
-				_disposed.Dispose();
-				_local.Release();
-			}
+			await _locks.Release(_name, _owner, _cooldown);
+			_disposed.Dispose();
+			_local.Release();
 		}
 
 		private async Task RenewUntilDisposed()
 		{
+			var delay = _locks.RenewInterval;
+
 			while (true)
 				try
 				{
-					await Task.Delay(_locks.RenewInterval, _disposed.Token);
+					await Task.Delay(delay, _disposed.Token);
 
-					if (await _locks.Renew(_name, _owner, _disposed.Token)) continue;
+					using var attempt = CancellationTokenSource.CreateLinkedTokenSource(_disposed.Token);
+					attempt.CancelAfter(_locks.RenewInterval);
+
+					if (await _locks.Renew(_name, _owner, attempt.Token))
+					{
+						delay = _locks.RenewInterval;
+						continue;
+					}
 
 					_logger.LogWarning("The lock {Lock} expired before it could be renewed", _name);
 					return;
@@ -189,6 +229,8 @@ internal sealed class MongoDistributedLock(IMongoDatabase database, ILogger<Mong
 				catch (Exception exception)
 				{
 					_logger.LogWarning(exception, "Could not renew the lock {Lock}, trying again", _name);
+					// Sooner than usual: a full interval more would let the lock expire.
+					delay = _locks.RenewInterval / 4;
 				}
 		}
 	}

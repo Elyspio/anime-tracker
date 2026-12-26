@@ -10,6 +10,7 @@ using AnimeTracker.Abstractions.Models.Base.Anime;
 using AnimeTracker.Abstractions.Models.Base.Dub;
 using AnimeTracker.Abstractions.Models.Base.Refresh;
 using AnimeTracker.Abstractions.Models.Base.Studios;
+using AnimeTracker.Abstractions.Models.Entities;
 using AnimeTracker.Adapters.Adn.Injections;
 using AnimeTracker.Adapters.Crunchyroll.Injections;
 using AnimeTracker.Adapters.Hangfire.Injections;
@@ -22,6 +23,8 @@ using Hangfire.Storage;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using MongoDB.Bson;
+using MongoDB.Driver;
 using NSubstitute;
 using Shouldly;
 using Xunit;
@@ -87,11 +90,11 @@ public class TwoInstancesTests(MongoFixture mongo)
 	///     One whole instance: its hosted services and its Hangfire server run. Stopped but never disposed:
 	///     Hangfire logs through a static that keeps the logger factory of one of them.
 	/// </summary>
-	private async Task<IHost> Start(IDubPlatformAdapter platform)
+	private async Task<IHost> Start(IDubPlatformAdapter platform, IAnimeSourceAdapter? source = null)
 	{
 		var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
 		builder.Services.AddSingleton(TimeProvider.System).AddPersistence(Configuration()).AddHangfireJobs(Configuration()).AddCore();
-		builder.Services.AddSingleton(Substitute.For<IAnimeSourceAdapter>());
+		builder.Services.AddSingleton(source ?? Substitute.For<IAnimeSourceAdapter>());
 		builder.Services.AddSingleton(platform);
 
 		var host = builder.Build();
@@ -115,6 +118,7 @@ public class TwoInstancesTests(MongoFixture mongo)
 	{
 		var jobs = Substitute.For<IHangfireJobAdapter>();
 		jobs.Enqueue(Arg.Any<Expression<Func<AnimeRefreshJob, Task>>>()).Returns("job");
+		jobs.IsPending("job").Returns(true);
 		await using var first = Services(jobs: jobs);
 		await using var second = Services(jobs: jobs);
 
@@ -131,6 +135,7 @@ public class TwoInstancesTests(MongoFixture mongo)
 	{
 		var jobs = Substitute.For<IHangfireJobAdapter>();
 		jobs.Enqueue(Arg.Any<Expression<Func<DubSyncJob, Task>>>()).Returns("job");
+		jobs.IsPending("job").Returns(true);
 		await using var first = Services(jobs: jobs, platform: Substitute.For<IDubPlatformAdapter>());
 		await using var second = Services(jobs: jobs, platform: Substitute.For<IDubPlatformAdapter>());
 
@@ -236,6 +241,100 @@ public class TwoInstancesTests(MongoFixture mongo)
 		(await runs.GetRecent(10, Cancellation)).Single().RunId.ShouldBe(run!.RunId);
 		await staying.ReceivedWithAnyArgs().Search(default!, Cancellation);
 		await second.StopAsync(Cancellation);
+	}
+
+	[Theory]
+	[InlineData("", 10_000)]
+	[InlineData("&socketTimeoutMS=45000", 45_000)]
+	[InlineData("&sockettimeoutms=0", 0)]
+	public void Gives_up_on_a_silent_MongoDB_after_ten_seconds_unless_told_otherwise(string option, int expectedMs)
+	{
+		var connectionString = $"mongodb://mongo.test/anime?appName=test{option}";
+		var configuration = new ConfigurationBuilder().AddInMemoryCollection([KeyValuePair.Create("ConnectionStrings:MongoDB", (string?)connectionString)]).Build();
+		using var services = new ServiceCollection().AddLogging().AddPersistence(configuration).BuildServiceProvider();
+
+		services.GetRequiredService<IMongoClient>().Settings.SocketTimeout.TotalMilliseconds.ShouldBe(expectedMs);
+		HangfireModule.ClientSettings(connectionString).SocketTimeout.TotalMilliseconds.ShouldBe(expectedMs);
+	}
+
+	[Fact]
+	public async Task A_run_queued_twice_is_done_once()
+	{
+		// Its first instance died after queuing the job and before recording its id, so another one queued
+		// the run again: both jobs exist.
+		var source = Substitute.For<IAnimeSourceAdapter>();
+		source.GetSeason(Fall2026, Arg.Any<CancellationToken>()).Returns(async _ =>
+		{
+			await Task.Delay(500, Cancellation);
+			return new[] { Anime() };
+		});
+		var host = await Start(Substitute.For<IDubPlatformAdapter>(), source);
+		var runs = host.Services.GetRequiredService<IRefreshRunRepository>();
+		var jobs = host.Services.GetRequiredService<IHangfireJobAdapter>();
+		var runId = Guid.NewGuid();
+		await runs.Queue(runId, Fall2026, RefreshKind.Season, DateTimeOffset.UtcNow, Cancellation);
+
+		string[] ids = [Enqueue(), Enqueue()];
+		await Until(() => Task.FromResult(!ids.Any(jobs.IsPending)), TimeSpan.FromSeconds(30));
+
+		await source.ReceivedWithAnyArgs(1).GetSeason(default!, Cancellation);
+		var run = (await runs.GetRecent(10, Cancellation)).Single(run => run.RunId == runId);
+		run.Status.ShouldBe(RefreshStatus.Succeeded);
+		ids.ShouldContain(run.JobId);
+		await host.StopAsync(Cancellation);
+
+		string Enqueue()
+		{
+			return jobs.Enqueue<AnimeRefreshJob>(job => job.RefreshSeason(Fall2026.Year, Fall2026.Season, runId));
+		}
+	}
+
+	[Fact]
+	public async Task A_run_belongs_to_the_first_job_that_begins_it()
+	{
+		await using var instance = Services();
+		var runs = instance.GetRequiredService<IRefreshRunRepository>();
+		var now = DateTimeOffset.UtcNow;
+		var runId = Guid.NewGuid();
+		await runs.Queue(runId, Fall2026, RefreshKind.Season, now, Cancellation);
+
+		(await runs.Begin(runId, "first", now, Cancellation)).ShouldBeTrue();
+		await runs.SetJob(runId, "second", Cancellation);
+		(await runs.Begin(runId, "second", now, Cancellation)).ShouldBeFalse();
+		// Handed to another instance, a job keeps its id.
+		(await runs.Begin(runId, "first", now, Cancellation)).ShouldBeTrue();
+
+		var closed = Guid.NewGuid();
+		var run = await runs.Queue(closed, Fall2026, RefreshKind.Season, now, Cancellation);
+		(await runs.Interrupt(run, now, Cancellation)).ShouldBeTrue();
+		(await runs.Begin(closed, "late", now, Cancellation)).ShouldBeFalse();
+	}
+
+	[Fact]
+	public async Task A_refresh_repairs_a_season_that_holds_an_anime_twice()
+	{
+		await using var instance = Services();
+		var animes = instance.GetRequiredService<IAnimeRepository>();
+		var stored = instance.GetRequiredService<IMongoDatabase>().GetCollection<AnimeEntity>("Anime");
+		await animes.Refresh(Fall2026, [Anime(), Anime(2), Anime(3)], Cancellation);
+		var before = await animes.GetBySeason(Fall2026, Cancellation);
+		var identities = before.Select(anime => (anime.SourceId, anime.Id)).ToArray();
+		var otherSeason = Anime();
+		otherSeason.Date = new AnimeDate(2027, AnimeSeason.Winter);
+		await animes.Refresh(otherSeason.Date, [otherSeason], Cancellation);
+		foreach (var sourceId in new[] { 1, 3 })
+		{
+			var copy = before.Single(anime => anime.SourceId == sourceId);
+			copy.Id = ObjectId.GenerateNewId();
+			await stored.InsertOneAsync(copy, cancellationToken: Cancellation);
+		}
+
+		// AniList repeats one, and no longer lists the third.
+		await animes.Refresh(Fall2026, [Anime(), Anime(2), Anime(2)], Cancellation);
+
+		var after = await animes.GetBySeason(Fall2026, Cancellation);
+		after.Select(anime => (anime.SourceId, anime.Id)).ShouldBe(identities, true);
+		(await animes.GetBySeason(otherSeason.Date, Cancellation)).Count.ShouldBe(1);
 	}
 
 	[Fact]

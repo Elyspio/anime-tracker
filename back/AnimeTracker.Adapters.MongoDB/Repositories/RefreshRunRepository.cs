@@ -45,31 +45,30 @@ internal class RefreshRunRepository(IMongoDatabase database, ILogger<RefreshRunR
 		using var trace = logger.Trace($"{Log.F(runId)} {Log.F(jobId)}");
 
 		await EntityCollection.UpdateOneAsync(
-			Filter.Eq(run => run.RunId, runId),
+			Filter.And(Filter.Eq(run => run.RunId, runId), Filter.Eq(run => run.JobId, null)),
 			Update.Set(run => run.JobId, jobId),
 			cancellationToken: cancellationToken);
 	}
 
-	public async Task Begin(Guid runId, AnimeDate date, RefreshKind kind, DateTimeOffset now, CancellationToken cancellationToken = default)
+	public async Task<bool> Begin(Guid runId, string jobId, DateTimeOffset now, CancellationToken cancellationToken = default)
 	{
-		using var trace = logger.Trace($"{Log.F(runId)} {Log.F(kind)}");
+		using var trace = logger.Trace($"{Log.F(runId)} {Log.F(jobId)}");
 
-		var update = Update
-			.Set(run => run.Status, RefreshStatus.Running)
-			.Set(run => run.UpdatedAt, now)
-			.Set(run => run.FinishedAt, (DateTimeOffset?)null)
-			.Set(run => run.Error, (string?)null)
-			.SetOnInsert(run => run.RunId, runId)
-			.SetOnInsert(run => run.Date, date)
-			.SetOnInsert(run => run.Kind, kind)
-			.SetOnInsert(run => run.Total, 0)
-			.SetOnInsert(run => run.StartedAt, now);
+		var result = await EntityCollection.UpdateOneAsync(
+			Filter.And(
+				Filter.Eq(run => run.RunId, runId),
+				Filter.Or(
+					Filter.Eq(run => run.JobId, jobId),
+					Filter.And(Filter.Eq(run => run.JobId, null), Active))),
+			Update
+				.Set(run => run.JobId, jobId)
+				.Set(run => run.Status, RefreshStatus.Running)
+				.Set(run => run.UpdatedAt, now)
+				.Set(run => run.FinishedAt, (DateTimeOffset?)null)
+				.Set(run => run.Error, (string?)null),
+			cancellationToken: cancellationToken);
 
-		await EntityCollection.UpdateOneAsync(
-			Filter.Eq(run => run.RunId, runId),
-			update,
-			new UpdateOptions { IsUpsert = true },
-			cancellationToken);
+		return result.MatchedCount == 1;
 	}
 
 	public async Task Progress(Guid runId, int total, DateTimeOffset now, CancellationToken cancellationToken = default)
@@ -136,6 +135,7 @@ internal class RefreshRunRepository(IMongoDatabase database, ILogger<RefreshRunR
 		var result = await EntityCollection.UpdateOneAsync(
 			Filter.And(
 				Filter.Eq(stored => stored.RunId, run.RunId),
+				Filter.Eq(stored => stored.JobId, run.JobId),
 				Filter.Eq(stored => stored.Status, run.Status),
 				Filter.Eq(stored => stored.UpdatedAt, run.UpdatedAt)),
 			Update

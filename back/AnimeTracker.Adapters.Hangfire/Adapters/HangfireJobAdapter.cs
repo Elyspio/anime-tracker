@@ -12,6 +12,8 @@ public class HangfireJobAdapter(ILogger<HangfireJobAdapter> logger) : IHangfireJ
 	private static readonly string[] PendingStates =
 		[EnqueuedState.StateName, ProcessingState.StateName, ScheduledState.StateName, AwaitingState.StateName];
 
+	public string CurrentJobId => CurrentJobFilter.JobId ?? throw new InvalidOperationException("No job is running here.");
+
 	public Task Schedule(string id, Expression<Func<Task>> methodCall, string cron)
 	{
 		using var trace = logger.Trace($"{Log.F(id)} {Log.F(cron)}");
