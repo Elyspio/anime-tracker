@@ -44,8 +44,10 @@ public class AnimeServiceTests
 	public AnimeServiceTests()
 	{
 		var clock = new FakeTimeProvider(Now);
+		_jobs.CurrentJobId.Returns("job-1");
+		_runs.Begin(Arg.Any<Guid>(), "job-1", Arg.Any<DateTimeOffset>(), Arg.Any<CancellationToken>()).Returns(true);
 
-		_service = new AnimeService(_animes, _runs, _dubMatches, _source, _dubs, _jobs, clock, NullLogger<AnimeService>.Instance);
+		_service = new AnimeService(_animes, _runs, _dubMatches, _source, _dubs, _jobs, LocalLock.Create(), clock, NullLogger<AnimeService>.Instance);
 	}
 
 	private static AnimeBase Anime(int sourceId)
@@ -93,7 +95,7 @@ public class AnimeServiceTests
 		};
 	}
 
-	private static RefreshRunEntity Run(Guid runId, RefreshStatus status = RefreshStatus.Running)
+	private static RefreshRunEntity Run(Guid runId, RefreshStatus status = RefreshStatus.Running, string? jobId = null)
 	{
 		return new RefreshRunEntity
 		{
@@ -105,7 +107,8 @@ public class AnimeServiceTests
 			StartedAt = Now,
 			UpdatedAt = Now,
 			FinishedAt = null,
-			Error = null
+			Error = null,
+			JobId = jobId
 		};
 	}
 
@@ -115,12 +118,14 @@ public class AnimeServiceTests
 		_runs.GetActive(Summer2026, RefreshKind.Season, Arg.Any<CancellationToken>()).Returns((RefreshRunEntity?)null);
 		_runs.Queue(Arg.Any<Guid>(), Summer2026, RefreshKind.Season, Now, Arg.Any<CancellationToken>())
 			.Returns(call => Run(call.Arg<Guid>(), RefreshStatus.Queued));
+		_jobs.Enqueue(Arg.Any<Expression<Func<AnimeRefreshJob, Task>>>()).Returns("job-1");
 
 		var result = await _service.QueueRefresh(Summer2026, TestContext.Current.CancellationToken);
 
 		result.AlreadyRunning.ShouldBeFalse();
 		result.Run.Status.ShouldBe(RefreshStatus.Queued);
 		_jobs.Received(1).Enqueue(Arg.Any<Expression<Func<AnimeRefreshJob, Task>>>());
+		await _runs.Received(1).SetJob(result.Run.RunId, "job-1", Arg.Any<CancellationToken>());
 	}
 
 	[Fact]
@@ -128,8 +133,9 @@ public class AnimeServiceTests
 	{
 		// This is what the controller turns into a 409. Enqueuing anyway would mean two identical
 		// refreshes racing to write the same season.
-		var existing = Run(Guid.NewGuid());
+		var existing = Run(Guid.NewGuid(), jobId: "job-0");
 		_runs.GetActive(Summer2026, RefreshKind.Season, Arg.Any<CancellationToken>()).Returns(existing);
+		_jobs.IsPending("job-0").Returns(true);
 
 		var result = await _service.QueueRefresh(Summer2026, TestContext.Current.CancellationToken);
 
@@ -137,6 +143,51 @@ public class AnimeServiceTests
 		result.Run.RunId.ShouldBe(existing.RunId);
 		_jobs.DidNotReceive().Enqueue(Arg.Any<Expression<Func<AnimeRefreshJob, Task>>>());
 		await _runs.DidNotReceive().Queue(Arg.Any<Guid>(), Arg.Any<AnimeDate>(), Arg.Any<RefreshKind>(), Arg.Any<DateTimeOffset>(), Arg.Any<CancellationToken>());
+	}
+
+	[Fact]
+	public async Task Queues_again_the_run_of_an_instance_that_died_before_handing_it_to_the_scheduler()
+	{
+		// Answering "already running" would lose the day's refresh: nothing runs it.
+		var orphan = Run(Guid.NewGuid(), RefreshStatus.Queued);
+		_runs.GetActive(Summer2026, RefreshKind.Season, Arg.Any<CancellationToken>()).Returns(orphan);
+		_jobs.Enqueue(Arg.Any<Expression<Func<AnimeRefreshJob, Task>>>()).Returns("job-2");
+
+		var result = await _service.QueueRefresh(Summer2026, TestContext.Current.CancellationToken);
+
+		result.AlreadyRunning.ShouldBeFalse();
+		result.Run.RunId.ShouldBe(orphan.RunId);
+		await _runs.Received(1).SetJob(orphan.RunId, "job-2", Arg.Any<CancellationToken>());
+		await _runs.DidNotReceiveWithAnyArgs().Queue(default, default!, default, default, TestContext.Current.CancellationToken);
+	}
+
+	[Fact]
+	public async Task Closes_a_run_whose_job_is_gone_and_queues_another()
+	{
+		var dead = Run(Guid.NewGuid(), jobId: "job-0");
+		_runs.GetActive(Summer2026, RefreshKind.Season, Arg.Any<CancellationToken>()).Returns(dead);
+		_runs.Interrupt(dead, Now, Arg.Any<CancellationToken>()).Returns(true);
+		_runs.Queue(Arg.Any<Guid>(), Summer2026, RefreshKind.Season, Now, Arg.Any<CancellationToken>())
+			.Returns(call => Run(call.Arg<Guid>(), RefreshStatus.Queued));
+
+		var result = await _service.QueueRefresh(Summer2026, TestContext.Current.CancellationToken);
+
+		result.AlreadyRunning.ShouldBeFalse();
+		result.Run.RunId.ShouldNotBe(dead.RunId);
+		_jobs.Received(1).Enqueue(Arg.Any<Expression<Func<AnimeRefreshJob, Task>>>());
+	}
+
+	[Fact]
+	public async Task Leaves_a_run_done_by_another_job_alone()
+	{
+		var runId = Guid.NewGuid();
+		_runs.Begin(runId, "job-1", Now, Arg.Any<CancellationToken>()).Returns(false);
+
+		await _service.RefreshAll(Summer2026, runId, TestContext.Current.CancellationToken);
+
+		await _source.DidNotReceiveWithAnyArgs().GetSeason(default!, TestContext.Current.CancellationToken);
+		await _runs.DidNotReceiveWithAnyArgs().Finish(default, default, default, default, default, TestContext.Current.CancellationToken);
+		await _dubs.DidNotReceiveWithAnyArgs().QueueSync(default!, TestContext.Current.CancellationToken);
 	}
 
 	[Fact]
@@ -162,7 +213,7 @@ public class AnimeServiceTests
 
 		Received.InOrder(() =>
 		{
-			_runs.Begin(runId, Summer2026, RefreshKind.Season, Now, Arg.Any<CancellationToken>());
+			_runs.Begin(runId, "job-1", Now, Arg.Any<CancellationToken>());
 			_source.GetSeason(Summer2026, Arg.Any<CancellationToken>());
 			_animes.Refresh(Summer2026, Arg.Any<IReadOnlyCollection<AnimeBase>>(), Arg.Any<CancellationToken>());
 		});

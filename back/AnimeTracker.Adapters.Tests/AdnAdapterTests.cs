@@ -1,10 +1,12 @@
 using System.Net;
 using AnimeTracker.Abstractions.Exceptions;
+using AnimeTracker.Abstractions.Interfaces.Adapters;
 using AnimeTracker.Adapters.Adn.Adapters;
 using AnimeTracker.Adapters.Adn.Configs;
 using AnimeTracker.Adapters.Adn.Http;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using NSubstitute;
 using Shouldly;
 using Xunit;
 
@@ -42,7 +44,7 @@ public class AdnAdapterTests
 	private static AdnAdapter Build(HttpMessageHandler handler)
 	{
 		var options = Options.Create(new AdnOptions { RequestDelayMs = 0 });
-		var client = new AdnClient(new FakeHttpClientFactory(handler), options, TimeProvider.System, NullLogger<AdnClient>.Instance);
+		var client = new AdnClient(new FakeHttpClientFactory(handler), options, Substitute.For<IDistributedLock>(), TimeProvider.System, NullLogger<AdnClient>.Instance);
 
 		return new AdnAdapter(client, NullLogger<AdnAdapter>.Instance);
 	}

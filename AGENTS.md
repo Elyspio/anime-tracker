@@ -42,6 +42,7 @@ back/
   AnimeTracker.Adapters.Hangfire/  Recurring-job scheduling, Mongo storage.
   AnimeTracker.Web/                API, auth, composition root, static SPA hosting.
   AnimeTracker.AppHost/            Aspire: MongoDB, Keycloak, API, Vite.
+  AnimeTracker.Integration.Tests/  Two instances against a real MongoDB (Testcontainers), one of them killed.
 front/
   src/config/    Runtime config, theme, view-mode preference
   src/core/api/  Axios client, TanStack Query hooks, hand-written API types
@@ -103,6 +104,10 @@ These are the properties the design rests on. Changing them is a product decisio
   `POST /api/animes/refresh` answers 202, which is what gives the button and the nightly job a single
   path and leaves a written record of every run. A season already refreshing comes back as **409**
   carrying that run.
+- **A run whose instance died is resumed, under the same run**, by another instance: Hangfire hands it the
+  job. That is not a retry, a run that failed stays failed. `Interrupted` is for the run whose job is gone.
+- **A run belongs to one job**, the first to begin it (`RefreshRun.JobId`). A run found without a job is
+  queued again under the same id, so two jobs can exist for it: the one refused by `Begin` does nothing.
 - **No automatic retry.** `GlobalJobFilters` sets `AutomaticRetry` to zero attempts. A refresh is
   idempotent and cheap to trigger again by hand; ten silent replays of a failing job are not
   something anyone asked for.
@@ -115,7 +120,7 @@ These are the properties the design rests on. Changing them is a product decisio
   and call it a success — `AniListClient` inspects the `errors` array.
 - `AnimeRepository.Refresh` replaces a season wholesale. One fetch carries every field an anime has,
   so there is nothing stored worth merging in; only the document id survives.
-- Tests never reach the network. Drive the adapter through `FakeHttpMessageHandler`.
+- Tests never reach the network beyond a local container. Drive the adapter through `FakeHttpMessageHandler`.
 
 ### French dub
 
@@ -205,6 +210,14 @@ These are the properties the design rests on. Changing them is a product decisio
   string and never read these.
 - The Mongo host port is pinned to 27017 because the set advertises itself as `localhost:27017`.
   On a random host port the driver would discover that address and dial a port nothing serves.
+- `IDistributedLock` (`MongoDistributedLock`, collection `locks`) is what replaces a `SemaphoreSlim` as
+  soon as two instances matter: queuing a run, fetching a studio, and the pace of each dub platform. It
+  expires 30 seconds after its holder died.
+- Both MongoDB clients (the application's and Hangfire's) set a **10 second socket timeout**, unless the
+  connection string has its own. Without it, when an instance and the MongoDB primary vanish together,
+  the survivor waits on dead connections and never takes the jobs over.
+- **A stop has to fit in the 30 seconds Kubernetes gives**: 5 for the requests still going, 5 for the
+  jobs, 13 at worst for the telemetry to flush. AniList's rate limit alone would hold it for minutes.
 - Hangfire nonetheless uses `CheckQueuedJobsStrategy.TailNotificationsCollection` rather than its
   default change-stream watcher. Both are instant; this one costs the app no dependency on the
   deployment's topology, so pointing it at a standalone MongoDB stays a supported configuration.
@@ -325,6 +338,8 @@ as `admin` and triggers a refresh — that button is the bootstrap path.
   *rules*: `DubTitlesTests`, `DubAlignerTests` and `DubCoverageTests` in Core, the refusal and
   malformed-reply cases in the adapter tests. The sync's choreography — which series is tried, in what
   order, what is saved, what the run says — lives in `DubServiceTests`, every port substituted.
+- Anything two instances share: extend `AnimeTracker.Integration.Tests`. It needs Docker, takes about a minute
+  and a half, and starts the real application as two processes to kill one. The sources stay local fakes.
 - Countdown formatting or filtering changes: extend `front/src/core/binge.test.ts`. Sort or
   threshold changes: `ranking.test.ts`. Run progress or duration: `refreshRuns.test.ts`. French dub
   filter and badge: `dub.test.ts`; where a click leads: `destinations.test.ts`. Addresses:
@@ -376,11 +391,16 @@ Production can therefore run a branch that `main` does not hold yet. Until that 
 next branch starts from `main` and its deployment would roll the open one back: say so before
 deploying over an unmerged PR.
 
-Run a **single replica**, and roll it with `strategy: Recreate`. The Hangfire server and the
-refresher are singletons, and `AnimeHostedService` proves it in both directions: `StopAsync`
-deletes the recurring job, so under a rolling update the departing pod would remove the schedule
-the new one just registered, and `StartAsync` marks every running refresh as interrupted, which a
-second live pod would apply to a run it does not own.
+The app runs with **several replicas**, without session affinity, and can be rolled. Every instance has a
+Hangfire server and registers the daily job; none removes it on stopping. A stopped instance gives its dub
+sync back within seconds; one that vanishes has its job taken over within 45 seconds (30 for
+`SlidingInvisibilityTimeout`, 15 for the queue poll). `CloseAbandonedRuns` closes only the runs whose
+job Hangfire no longer holds. Nothing in memory may be needed by the other instance: use the store.
+
+Versions before this rule **deleted the daily job on stopping and closed every running run on starting**:
+stop them completely before starting this one, and the reverse for a rollback. The same goes for an upgrade
+of Hangfire.Mongo that migrates its schema, and for a change to the parameters of a job's method: keep the
+old overload until the jobs stored with it are gone.
 
 The French dub egress proxy lives in the infrastructure repository, as a container of the qBittorrent
 pod (`kubernetes/apps/torrent`, `dubEgress` in its values): a tinyproxy limited to the platforms'

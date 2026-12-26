@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using AnimeTracker.Abstractions.Exceptions;
+using AnimeTracker.Abstractions.Interfaces.Adapters;
 using AnimeTracker.Abstractions.Models.Base.Dub;
 using AnimeTracker.Adapters.Adn.Configs;
 using Microsoft.Extensions.Logging;
@@ -12,12 +13,13 @@ namespace AnimeTracker.Adapters.Adn.Http;
 
 /// <summary>
 ///     Calls ADN's public gateway. No token and no anti-bot to satisfy, but the same discipline as
-///     Crunchyroll: one request at a time, spaced out, and anything that is not an answer about the
+///     Crunchyroll: one request at a time across every instance, spaced out, and anything that is not an answer about the
 ///     catalogue — a refusal, an outage, the proxy down — reported as the platform being unavailable.
 /// </summary>
 internal class AdnClient(
 	IHttpClientFactory httpClientFactory,
 	IOptions<AdnOptions> options,
+	IDistributedLock distributedLock,
 	TimeProvider timeProvider,
 	ILogger<AdnClient> logger
 )
@@ -64,8 +66,12 @@ internal class AdnClient(
 
 		try
 		{
-			var wait = _lastRequest + TimeSpan.FromMilliseconds(options.Value.RequestDelayMs) - timeProvider.GetUtcNow();
+			var delay = TimeSpan.FromMilliseconds(options.Value.RequestDelayMs);
+			var wait = _lastRequest + delay - timeProvider.GetUtcNow();
 			if (wait > TimeSpan.Zero) await Task.Delay(wait, cancellationToken);
+
+			// Every instance leaves through the same egress address: the pace is theirs together.
+			await using var turn = await distributedLock.Acquire($"platform:{DubPlatform.Adn}", delay, cancellationToken);
 
 			using var client = httpClientFactory.CreateClient(ClientName);
 			response = await client.SendAsync(request, cancellationToken);

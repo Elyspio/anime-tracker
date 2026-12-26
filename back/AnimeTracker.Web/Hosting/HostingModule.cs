@@ -10,6 +10,9 @@ namespace AnimeTracker.Web.Hosting;
 /// </summary>
 public static class HostingModule
 {
+	/// <summary>What the requests still going get once the application is told to stop.</summary>
+	private static readonly TimeSpan StoppingRequestTimeout = TimeSpan.FromSeconds(5);
+
 	private const string HealthEndpointPath = "/health";
 	private const string AlivenessEndpointPath = "/alive";
 
@@ -27,6 +30,39 @@ public static class HostingModule
 		builder.Services.ConfigureHttpClientDefaults(http => http.AddServiceDiscovery());
 
 		return builder;
+	}
+
+	/// <summary>
+	///     Cancels the requests that outlast a stop. A studio waiting out AniList's rate limit can take
+	///     minutes, and the server would hold the whole shutdown for it, up to the 30 seconds after which
+	///     the pod is killed.
+	/// </summary>
+	public static WebApplication UseStoppingRequestTimeout(this WebApplication app)
+	{
+		var expired = new CancellationTokenSource();
+		app.Lifetime.ApplicationStopping.Register(() => expired.CancelAfter(StoppingRequestTimeout));
+
+		app.Use(async (context, next) =>
+		{
+			var clientGone = context.RequestAborted;
+			using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(clientGone, expired.Token);
+			context.RequestAborted = cancelled.Token;
+
+			try
+			{
+				await next(context);
+			}
+			catch (OperationCanceledException) when (expired.IsCancellationRequested && !clientGone.IsCancellationRequested && !context.Response.HasStarted)
+			{
+				context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+			}
+			finally
+			{
+				context.RequestAborted = clientGone;
+			}
+		});
+
+		return app;
 	}
 
 	public static WebApplication MapDefaultEndpoints(this WebApplication app)

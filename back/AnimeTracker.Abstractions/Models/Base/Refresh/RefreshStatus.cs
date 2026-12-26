@@ -19,8 +19,8 @@ public enum RefreshStatus
 	Failed,
 
 	/// <summary>
-	///     The process died while this run was in flight. Nothing is walking it any more, so it is
-	///     closed at the next startup rather than left claiming progress forever.
+	///     The process died while this run was in flight, and the scheduler holds no job to resume it.
+	///     Nothing will ever finish it, so it is closed rather than left claiming progress forever.
 	/// </summary>
 	Interrupted
 }

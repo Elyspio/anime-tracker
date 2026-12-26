@@ -59,12 +59,19 @@ internal class AnimeRepository(IMongoDatabase database, ILogger<AnimeRepository>
 
 		await EnsureIndexes(cancellationToken);
 
-		var existing = (await EntityCollection.Find(SeasonFilter(date)).ToListAsync(cancellationToken))
-			.ToDictionary(anime => anime.SourceId);
+		// Two refreshes of a season can overlap, when an instance lost its job without knowing it yet, and
+		// both insert what neither found. Only this collection holds an anime's document id, everything
+		// else refers to its SourceId: the extra copies carry nothing of their own.
+		var copies = (await EntityCollection.Find(SeasonFilter(date)).SortBy(anime => anime.Id).ToListAsync(cancellationToken))
+			.GroupBy(anime => anime.SourceId)
+			.ToArray();
+		var existing = copies.ToDictionary(group => group.Key, group => group.First());
+		var extras = copies.SelectMany(group => group.Skip(1)).ToArray();
 
 		// Replace wholesale: one fetch carries every field an anime has, episodes included, so there
 		// is nothing stored worth merging in. Only the document id has to survive.
-		var operations = animes.Select(WriteModel<AnimeEntity> (anime) =>
+		// AniList can repeat an anime when its order moves between two pages.
+		var operations = animes.DistinctBy(anime => anime.SourceId).Select(WriteModel<AnimeEntity> (anime) =>
 		{
 			var entity = anime.Adapt<AnimeEntity>();
 
@@ -73,7 +80,13 @@ internal class AnimeRepository(IMongoDatabase database, ILogger<AnimeRepository>
 			entity.Id = stored.Id;
 
 			return new ReplaceOneModel<AnimeEntity>(Filter.Eq(e => e.Id, stored.Id), entity);
-		});
+		}).ToList();
+
+		if (extras.Length > 0)
+		{
+			logger.LogWarning("Season {Date} holds extra copies of the animes {SourceIds}, deleting them", date, extras.Select(anime => anime.SourceId).Distinct());
+			operations.Add(new DeleteManyModel<AnimeEntity>(Filter.In(e => e.Id, extras.Select(anime => anime.Id))));
+		}
 
 		await EntityCollection.BulkWriteAsync(operations, new BulkWriteOptions { IsOrdered = false }, cancellationToken);
 	}

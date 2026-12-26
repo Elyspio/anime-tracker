@@ -4,6 +4,9 @@ namespace AnimeTracker.Abstractions.Interfaces.Adapters;
 
 public interface IHangfireJobAdapter
 {
+	/// <summary>The id of the job calling this. The same one when a job is handed to another instance.</summary>
+	string CurrentJobId { get; }
+
 	/// <summary>Registers or updates a recurring job.</summary>
 	Task Schedule(string id, Expression<Func<Task>> methodCall, string cron);
 
@@ -13,5 +16,6 @@ public interface IHangfireJobAdapter
 	/// </summary>
 	string Enqueue<T>(Expression<Func<T, Task>> methodCall) where T : notnull;
 
-	void Clear(string id);
+	/// <summary>Whether the job is still to be done or being done, by whichever instance.</summary>
+	bool IsPending(string id);
 }

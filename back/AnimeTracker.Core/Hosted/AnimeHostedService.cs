@@ -1,33 +1,52 @@
 using AnimeTracker.Abstractions.Interfaces.Adapters;
-using AnimeTracker.Abstractions.Interfaces.Repositories;
+using AnimeTracker.Abstractions.Interfaces.Services;
 using AnimeTracker.Core.Services;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 namespace AnimeTracker.Core.Hosted;
 
-/// <summary>Registers the daily season refresh with the scheduler. Exempt from tracing: no behaviour of its own.</summary>
+/// <summary>
+///     Registers the daily season refresh with the scheduler, then watches for abandoned runs. Exempt
+///     from tracing: no behaviour of its own.
+///     <para>
+///         Every instance does both. Registering a job already registered changes nothing, and stopping
+///         never removes it: the other instances still need it, and so does the next start.
+///     </para>
+/// </summary>
 public class AnimeHostedService(
 	IHangfireJobAdapter hangfireJobAdapter,
-	IRefreshRunRepository refreshRunRepository,
+	IAnimeService animeService,
 	AnimeRefreshJob refreshJob,
-	TimeProvider timeProvider
-) : IHostedService
+	ILogger<AnimeHostedService> logger
+) : BackgroundService
 {
 	private const string DailyAtNoon = "0 12 * * *";
 
-	public async Task StartAsync(CancellationToken cancellationToken)
-	{
-		// A run marked as running cannot have survived the process that was running it. The
-		// deployment runs a single replica, so nothing else can own one either — closing them here is
-		// what stops the dashboard from showing yesterday's crash as still in progress.
-		await refreshRunRepository.MarkRunningAsInterrupted(timeProvider.GetUtcNow(), cancellationToken);
+	private static readonly TimeSpan WatchInterval = TimeSpan.FromSeconds(30);
 
+	public override async Task StartAsync(CancellationToken cancellationToken)
+	{
 		await hangfireJobAdapter.Schedule(AnimeRefreshJob.RecurringJobId, () => refreshJob.RefreshCurrentSeason(), DailyAtNoon);
+
+		await base.StartAsync(cancellationToken);
 	}
 
-	public Task StopAsync(CancellationToken cancellationToken)
+	protected override async Task ExecuteAsync(CancellationToken stoppingToken)
 	{
-		hangfireJobAdapter.Clear(AnimeRefreshJob.RecurringJobId);
-		return Task.CompletedTask;
+		using var timer = new PeriodicTimer(WatchInterval);
+
+		do
+		{
+			try
+			{
+				await animeService.CloseAbandonedRuns(stoppingToken);
+			}
+			catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+			{
+				// An exception leaving this method stops the whole application; the next pass will do.
+				logger.LogWarning(exception, "Could not look for abandoned runs");
+			}
+		} while (await timer.WaitForNextTickAsync(stoppingToken));
 	}
 }
