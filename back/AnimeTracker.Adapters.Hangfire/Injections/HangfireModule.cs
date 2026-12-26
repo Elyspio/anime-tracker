@@ -31,6 +31,10 @@ public static class HangfireModule
 				},
 				Prefix = "hangfire",
 				CheckConnection = true,
+				// How long after an instance vanished its running job is handed to another one. The holder
+				// renews it five times in that delay; the default of five minutes would leave a refresh
+				// hanging that long after a power cut.
+				SlidingInvisibilityTimeout = TimeSpan.FromSeconds(30),
 				// Hangfire.Mongo watches a change stream by default, which only exists on a replica
 				// set. Tailing the capped notifications collection is just as immediate and works
 				// on a standalone server too, so where this is deployed stays an operational choice
@@ -42,8 +46,9 @@ public static class HangfireModule
 		// automatic attempts would replay a failing job ten times over without anyone asking.
 		GlobalJobFilters.Filters.Add(new AutomaticRetryAttribute { Attempts = 0 });
 
-		// Two workers so a second season does not have to wait out the first. Each refresh is a
-		// single API call, so this decides nothing about how hard the source is hit.
+		// Two workers per instance so a second season does not have to wait out the first. Each refresh
+		// is a single API call and the dub platforms are paced across instances, so this decides nothing
+		// about how hard a source is hit. The name is only a prefix: Hangfire makes each server unique.
 		services.AddHangfireServer(options =>
 		{
 			options.ServerName = "anime-tracker";

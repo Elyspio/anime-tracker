@@ -1,7 +1,6 @@
 using Elyspio.Utils.Results;
 using AnimeTracker.Abstractions.Errors;
 using Elyspio.Utils.Telemetry;
-using System.Collections.Concurrent;
 using AnimeTracker.Abstractions.Interfaces.Adapters;
 using AnimeTracker.Abstractions.Interfaces.Repositories;
 using AnimeTracker.Abstractions.Interfaces.Services;
@@ -16,16 +15,11 @@ public class StudioService(
 	IStudioFilmographyRepository studioRepository,
 	IAnimeRepository animeRepository,
 	IAnimeSourceAdapter sourceAdapter,
+	IDistributedLock distributedLock,
 	TimeProvider timeProvider,
 	ILogger<StudioService> logger
 ) : IStudioService
 {
-	/// <summary>
-	///     One fetch per studio at a time. The first read of a studio is anonymous and costs the source a
-	///     request per fifty works; ten visitors landing on the same link must not cost ten times that.
-	/// </summary>
-	private readonly ConcurrentDictionary<int, SemaphoreSlim> _fetches = new();
-
 	public async Task<Result<StudioFilmography>> Get(int studioId, CancellationToken cancellationToken = default)
 	{
 		using var trace = logger.Trace($"{Log.F(studioId)}");
@@ -67,25 +61,19 @@ public class StudioService(
 	{
 		if (!await IsKnown(studioId, cancellationToken)) return NotFound(studioId);
 
-		var gate = _fetches.GetOrAdd(studioId, _ => new SemaphoreSlim(1, 1));
+		// One fetch per studio at a time, whichever instance is asked. The first read of a studio is
+		// anonymous and costs the source a request per fifty works; ten visitors landing on the same link
+		// must not cost ten times that.
+		await using var gate = await distributedLock.Acquire($"studio:{studioId}", cancellationToken: cancellationToken);
 
-		await gate.WaitAsync(cancellationToken);
+		// Whoever held the gate may have just stored what this call came for.
+		if (!replace && await studioRepository.Get(studioId, cancellationToken) is { } stored) return StudioAssembler.Convert(stored);
 
-		try
-		{
-			// Whoever held the gate may have just stored what this call came for.
-			if (!replace && await studioRepository.Get(studioId, cancellationToken) is { } stored) return StudioAssembler.Convert(stored);
+		if (!(await FromSource(studioId, cancellationToken)).TryGet(out var filmography, out var error)) return error;
 
-			if (!(await FromSource(studioId, cancellationToken)).TryGet(out var filmography, out var error)) return error;
+		var saved = await studioRepository.Save(filmography, timeProvider.GetUtcNow(), cancellationToken);
 
-			var saved = await studioRepository.Save(filmography, timeProvider.GetUtcNow(), cancellationToken);
-
-			return StudioAssembler.Convert(saved);
-		}
-		finally
-		{
-			gate.Release();
-		}
+		return StudioAssembler.Convert(saved);
 	}
 
 	/// <summary>

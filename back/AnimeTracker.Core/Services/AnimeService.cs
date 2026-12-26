@@ -17,10 +17,14 @@ public class AnimeService(
 	IAnimeSourceAdapter sourceAdapter,
 	IDubService dubService,
 	IHangfireJobAdapter hangfireJobAdapter,
+	IDistributedLock distributedLock,
 	TimeProvider timeProvider,
 	ILogger<AnimeService> logger
 ) : IAnimeService
 {
+	/// <summary>Leaves whoever is queuing a run the time to hand its job to the scheduler.</summary>
+	private static readonly TimeSpan AbandonedAfter = TimeSpan.FromMinutes(1);
+
 	public async Task<IReadOnlyCollection<Anime>> GetBySeason(AnimeDate date, CancellationToken cancellationToken = default)
 	{
 		using var _ = logger.Trace($"{Log.F(date)}");
@@ -43,6 +47,10 @@ public class AnimeService(
 	{
 		using var _ = logger.Trace($"{Log.F(date)}");
 
+		// Looking and queuing are one step for every instance: the nightly job on one and the button on
+		// another would both find the season idle.
+		await using var gate = await distributedLock.Acquire($"queue:{RefreshKind.Season}:{date.Year}-{date.Season}", cancellationToken: cancellationToken);
+
 		// A dub sync of the season may still be going. It does not block a refresh, which is what feeds it.
 		var active = await refreshRunRepository.GetActive(date, RefreshKind.Season, cancellationToken);
 
@@ -54,7 +62,9 @@ public class AnimeService(
 
 		var run = await refreshRunRepository.Queue(runId, date, RefreshKind.Season, timeProvider.GetUtcNow(), cancellationToken);
 
-		hangfireJobAdapter.Enqueue<AnimeRefreshJob>(job => job.RefreshSeason(date.Year, date.Season, runId));
+		var jobId = hangfireJobAdapter.Enqueue<AnimeRefreshJob>(job => job.RefreshSeason(date.Year, date.Season, runId));
+
+		await refreshRunRepository.SetJob(runId, jobId, CancellationToken.None);
 
 		return new RefreshQueueResult(false, RefreshRunAssembler.Convert(run));
 	}
@@ -66,6 +76,22 @@ public class AnimeService(
 		var runs = await refreshRunRepository.GetRecent(limit, cancellationToken);
 
 		return runs.Select(RefreshRunAssembler.Convert).ToArray();
+	}
+
+	public async Task CloseAbandonedRuns(CancellationToken cancellationToken = default)
+	{
+		using var _ = logger.Trace();
+
+		var now = timeProvider.GetUtcNow();
+
+		foreach (var run in await refreshRunRepository.GetActive(cancellationToken))
+		{
+			if (now - run.UpdatedAt < AbandonedAfter) continue;
+			if (run.JobId is { } jobId && hangfireJobAdapter.IsPending(jobId)) continue;
+
+			if (await refreshRunRepository.Interrupt(run, now, cancellationToken))
+				logger.LogWarning("The {Kind} run {RunId} of {Date} was abandoned and is now closed", run.Kind, run.RunId, run.Date);
+		}
 	}
 
 	public async Task RefreshAll(AnimeDate date, Guid runId, CancellationToken cancellationToken = default)

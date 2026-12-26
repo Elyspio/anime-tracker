@@ -1,11 +1,13 @@
 using System.Net;
 using System.Text;
 using AnimeTracker.Abstractions.Exceptions;
+using AnimeTracker.Abstractions.Interfaces.Adapters;
 using AnimeTracker.Adapters.Crunchyroll.Adapters;
 using AnimeTracker.Adapters.Crunchyroll.Configs;
 using AnimeTracker.Adapters.Crunchyroll.Http;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using NSubstitute;
 using Shouldly;
 using Xunit;
 
@@ -63,7 +65,7 @@ public class CrunchyrollAdapterTests
 	private static CrunchyrollAdapter Build(HttpMessageHandler handler)
 	{
 		var options = Options.Create(new CrunchyrollOptions { RequestDelayMs = 0 });
-		var client = new CrunchyrollClient(new FakeHttpClientFactory(handler), options, TimeProvider.System, NullLogger<CrunchyrollClient>.Instance);
+		var client = new CrunchyrollClient(new FakeHttpClientFactory(handler), options, Substitute.For<IDistributedLock>(), TimeProvider.System, NullLogger<CrunchyrollClient>.Instance);
 
 		return new CrunchyrollAdapter(client, options, NullLogger<CrunchyrollAdapter>.Instance);
 	}
@@ -97,7 +99,7 @@ public class CrunchyrollAdapterTests
 	public async Task Sends_everything_to_the_gateway_when_there_is_one_but_links_to_the_public_site()
 	{
 		var options = Options.Create(new CrunchyrollOptions { RequestDelayMs = 0, Gateway = "http://10.0.1.123:8889" });
-		var client = new CrunchyrollClient(new FakeHttpClientFactory(Recorded()), options, TimeProvider.System, NullLogger<CrunchyrollClient>.Instance);
+		var client = new CrunchyrollClient(new FakeHttpClientFactory(Recorded()), options, Substitute.For<IDistributedLock>(), TimeProvider.System, NullLogger<CrunchyrollClient>.Instance);
 		var adapter = new CrunchyrollAdapter(client, options, NullLogger<CrunchyrollAdapter>.Instance);
 
 		var series = await adapter.GetSeries(Series, TestContext.Current.CancellationToken);

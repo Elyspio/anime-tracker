@@ -13,5 +13,6 @@ public interface IHangfireJobAdapter
 	/// </summary>
 	string Enqueue<T>(Expression<Func<T, Task>> methodCall) where T : notnull;
 
-	void Clear(string id);
+	/// <summary>Whether the job is still to be done or being done, by whichever instance.</summary>
+	bool IsPending(string id);
 }

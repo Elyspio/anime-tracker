@@ -19,6 +19,13 @@ public interface IAnimeService
 	/// <summary>Most recent refresh runs, newest first.</summary>
 	Task<IReadOnlyCollection<RefreshRun>> GetRecentRuns(int limit, CancellationToken cancellationToken = default);
 
+	/// <summary>
+	///     Closes the runs no instance will ever finish, so that they stop blocking their season. A run
+	///     whose instance died but whose job the scheduler still holds is left alone: another instance
+	///     resumes it.
+	/// </summary>
+	Task CloseAbandonedRuns(CancellationToken cancellationToken = default);
+
 	/// <summary>Fetches a season from the source and replaces what is stored, reporting against <paramref name="runId" />.</summary>
 	Task RefreshAll(AnimeDate date, Guid runId, CancellationToken cancellationToken = default);
 }

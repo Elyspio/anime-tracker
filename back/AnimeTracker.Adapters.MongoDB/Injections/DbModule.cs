@@ -1,4 +1,5 @@
 using Elyspio.Utils.Telemetry;
+using AnimeTracker.Abstractions.Interfaces.Adapters;
 using AnimeTracker.Abstractions.Interfaces.Repositories;
 using AnimeTracker.Adapters.MongoDB.Repositories;
 using AnimeTracker.Adapters.MongoDB.Technical;
@@ -29,6 +30,7 @@ public static class DbModule
 		});
 
 		services.AddSingleton(sp => sp.GetRequiredService<IMongoClient>().GetDatabase(databaseName));
+		services.AddSingleton<IDistributedLock, MongoDistributedLock>();
 
 		services.AddSingleton<IAnimeRepository, AnimeRepository>();
 		services.AddSingleton<IRefreshRunRepository, RefreshRunRepository>();

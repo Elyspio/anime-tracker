@@ -35,7 +35,7 @@ public class StudioServiceTests
 
 	public StudioServiceTests()
 	{
-		_service = new StudioService(_studios, _animes, _source, new FixedTimeProvider(Now), NullLogger<StudioService>.Instance);
+		_service = new StudioService(_studios, _animes, _source, LocalLock.Create(), new FixedTimeProvider(Now), NullLogger<StudioService>.Instance);
 
 		_studios.Save(Arg.Any<StudioFilmographyBase>(), Arg.Any<DateTimeOffset>(), Arg.Any<CancellationToken>())
 			.Returns(call => Entity(call.Arg<StudioFilmographyBase>().Works.ToArray(), call.Arg<DateTimeOffset>()));

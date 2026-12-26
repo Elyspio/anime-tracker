@@ -16,6 +16,8 @@ internal class RefreshRunRepository(IMongoDatabase database, ILogger<RefreshRunR
 
 	private static readonly UpdateDefinitionBuilder<RefreshRunEntity> Update = Builders<RefreshRunEntity>.Update;
 
+	private static readonly FilterDefinition<RefreshRunEntity> Active = Filter.In(run => run.Status, new[] { RefreshStatus.Queued, RefreshStatus.Running });
+
 	public async Task<RefreshRunEntity> Queue(Guid runId, AnimeDate date, RefreshKind kind, DateTimeOffset now, CancellationToken cancellationToken = default)
 	{
 		using var trace = logger.Trace($"{Log.F(runId)} {Log.F(date)} {Log.F(kind)}");
@@ -38,6 +40,16 @@ internal class RefreshRunRepository(IMongoDatabase database, ILogger<RefreshRunR
 		return entity;
 	}
 
+	public async Task SetJob(Guid runId, string jobId, CancellationToken cancellationToken = default)
+	{
+		using var trace = logger.Trace($"{Log.F(runId)} {Log.F(jobId)}");
+
+		await EntityCollection.UpdateOneAsync(
+			Filter.Eq(run => run.RunId, runId),
+			Update.Set(run => run.JobId, jobId),
+			cancellationToken: cancellationToken);
+	}
+
 	public async Task Begin(Guid runId, AnimeDate date, RefreshKind kind, DateTimeOffset now, CancellationToken cancellationToken = default)
 	{
 		using var trace = logger.Trace($"{Log.F(runId)} {Log.F(kind)}");
@@ -45,13 +57,13 @@ internal class RefreshRunRepository(IMongoDatabase database, ILogger<RefreshRunR
 		var update = Update
 			.Set(run => run.Status, RefreshStatus.Running)
 			.Set(run => run.UpdatedAt, now)
+			.Set(run => run.FinishedAt, (DateTimeOffset?)null)
+			.Set(run => run.Error, (string?)null)
 			.SetOnInsert(run => run.RunId, runId)
 			.SetOnInsert(run => run.Date, date)
 			.SetOnInsert(run => run.Kind, kind)
 			.SetOnInsert(run => run.Total, 0)
-			.SetOnInsert(run => run.StartedAt, now)
-			.SetOnInsert(run => run.FinishedAt, (DateTimeOffset?)null)
-			.SetOnInsert(run => run.Error, (string?)null);
+			.SetOnInsert(run => run.StartedAt, now);
 
 		await EntityCollection.UpdateOneAsync(
 			Filter.Eq(run => run.RunId, runId),
@@ -91,12 +103,19 @@ internal class RefreshRunRepository(IMongoDatabase database, ILogger<RefreshRunR
 		using var trace = logger.Trace($"{Log.F(date)} {Log.F(kind)}");
 
 		var filter = Filter.And(
-			Filter.In(run => run.Status, new[] { RefreshStatus.Queued, RefreshStatus.Running }),
+			Active,
 			Filter.Eq(run => run.Date.Year, date.Year),
 			Filter.Eq(run => run.Date.Season, date.Season),
 			KindIs(kind));
 
 		return await EntityCollection.Find(filter).FirstOrDefaultAsync(cancellationToken);
+	}
+
+	public async Task<List<RefreshRunEntity>> GetActive(CancellationToken cancellationToken = default)
+	{
+		using var trace = logger.Trace();
+
+		return await EntityCollection.Find(Active).ToListAsync(cancellationToken);
 	}
 
 	public async Task<List<RefreshRunEntity>> GetRecent(int limit, CancellationToken cancellationToken = default)
@@ -110,22 +129,23 @@ internal class RefreshRunRepository(IMongoDatabase database, ILogger<RefreshRunR
 			.ToListAsync(cancellationToken);
 	}
 
-	public async Task<long> MarkRunningAsInterrupted(DateTimeOffset now, CancellationToken cancellationToken = default)
+	public async Task<bool> Interrupt(RefreshRunEntity run, DateTimeOffset now, CancellationToken cancellationToken = default)
 	{
-		using var trace = logger.Trace();
+		using var trace = logger.Trace($"{Log.F(run.RunId)}");
 
-		// Running only: a queued job is still sitting in Hangfire's own storage and will be picked up
-		// after the restart, so closing it here would contradict what is about to happen.
-		var result = await EntityCollection.UpdateManyAsync(
-			Filter.Eq(run => run.Status, RefreshStatus.Running),
+		var result = await EntityCollection.UpdateOneAsync(
+			Filter.And(
+				Filter.Eq(stored => stored.RunId, run.RunId),
+				Filter.Eq(stored => stored.Status, run.Status),
+				Filter.Eq(stored => stored.UpdatedAt, run.UpdatedAt)),
 			Update
-				.Set(run => run.Status, RefreshStatus.Interrupted)
-				.Set(run => run.Error, "The process stopped while this run was going.")
-				.Set(run => run.UpdatedAt, now)
-				.Set(run => run.FinishedAt, now),
+				.Set(stored => stored.Status, RefreshStatus.Interrupted)
+				.Set(stored => stored.Error, "The process stopped while this run was going.")
+				.Set(stored => stored.UpdatedAt, now)
+				.Set(stored => stored.FinishedAt, now),
 			cancellationToken: cancellationToken);
 
-		return result.ModifiedCount;
+		return result.ModifiedCount == 1;
 	}
 
 	/// <summary>Runs written before the kind existed carry no field, and every one of them was a season refresh.</summary>

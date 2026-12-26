@@ -55,7 +55,7 @@ public class DubServiceTests
 
 	private DubService Service(params IDubPlatformAdapter[] platforms)
 	{
-		return new DubService(_animes, _matches, _overrides, _runs, platforms.Length == 0 ? [_crunchyroll] : platforms, _jobs,
+		return new DubService(_animes, _matches, _overrides, _runs, platforms.Length == 0 ? [_crunchyroll] : platforms, _jobs, LocalLock.Create(),
 			new FakeTimeProvider(Now), NullLogger<DubService>.Instance);
 	}
 
@@ -166,7 +166,7 @@ public class DubServiceTests
 	public async Task Queues_nothing_when_no_platform_is_configured()
 	{
 		// No egress proxy, no platform adapter: the platforms are not asked, and no run pretends otherwise.
-		var service = new DubService(_animes, _matches, _overrides, _runs, [], _jobs, new FakeTimeProvider(Now), NullLogger<DubService>.Instance);
+		var service = new DubService(_animes, _matches, _overrides, _runs, [], _jobs, LocalLock.Create(), new FakeTimeProvider(Now), NullLogger<DubService>.Instance);
 
 		(await service.QueueSync(Summer2026, TestContext.Current.CancellationToken)).ShouldBeNull();
 
@@ -461,6 +461,25 @@ public class DubServiceTests
 		await Should.ThrowAsync<TimeoutException>(() => Service().Sync(Summer2026, runId, TestContext.Current.CancellationToken));
 
 		await _runs.Received(1).Finish(runId, RefreshStatus.Failed, 0, "mongo", Now, CancellationToken.None);
+	}
+
+	[Fact]
+	public async Task Leaves_the_run_open_when_its_instance_stops()
+	{
+		// Closed, it would read as a failure while another instance is already resuming it.
+		using var stopping = new CancellationTokenSource();
+		var runId = Guid.NewGuid();
+		Season(Anime(1));
+		_crunchyroll.Search(Arg.Any<string>(), Arg.Any<CancellationToken>()).Returns<IReadOnlyList<PlatformSeriesSummary>>(_ =>
+		{
+			stopping.Cancel();
+			throw new OperationCanceledException(stopping.Token);
+		});
+
+		await Should.ThrowAsync<OperationCanceledException>(() => Service().Sync(Summer2026, runId, stopping.Token));
+
+		await _runs.Received(1).Begin(runId, Summer2026, RefreshKind.Dub, Now, Arg.Any<CancellationToken>());
+		await _runs.DidNotReceiveWithAnyArgs().Finish(default, default, default, default, default, TestContext.Current.CancellationToken);
 	}
 
 	[Fact]

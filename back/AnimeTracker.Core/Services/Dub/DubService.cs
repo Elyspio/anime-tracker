@@ -23,6 +23,7 @@ public class DubService(
 	IRefreshRunRepository refreshRunRepository,
 	IEnumerable<IDubPlatformAdapter> platforms,
 	IHangfireJobAdapter hangfireJobAdapter,
+	IDistributedLock distributedLock,
 	TimeProvider timeProvider,
 	ILogger<DubService> logger
 ) : IDubService
@@ -48,6 +49,8 @@ public class DubService(
 			return null;
 		}
 
+		await using var gate = await distributedLock.Acquire($"queue:{RefreshKind.Dub}:{date.Year}-{date.Season}", cancellationToken: cancellationToken);
+
 		// A sync still queued reads the season when it starts, so it will see what was just stored. One
 		// already running will not, and the next night's catches up: a second sync alongside it would
 		// only ask the platforms everything twice.
@@ -58,7 +61,10 @@ public class DubService(
 
 		try
 		{
-			hangfireJobAdapter.Enqueue<DubSyncJob>(job => job.SyncSeason(date.Year, date.Season, runId));
+			// Hangfire replaces the token with one that fires when the instance stops.
+			var jobId = hangfireJobAdapter.Enqueue<DubSyncJob>(job => job.SyncSeason(date.Year, date.Season, runId, CancellationToken.None));
+
+			await refreshRunRepository.SetJob(runId, jobId, CancellationToken.None);
 		}
 		catch (Exception exception)
 		{
@@ -150,6 +156,12 @@ public class DubService(
 				problems.Count == 0 ? null : string.Join("; ", problems),
 				timeProvider.GetUtcNow(),
 				cancellationToken);
+		}
+		catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+		{
+			// This instance is stopping, the sync is not over: the scheduler hands the job, and this same
+			// run, to another one.
+			throw;
 		}
 		catch (Exception exception)
 		{

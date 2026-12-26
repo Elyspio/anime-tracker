@@ -2,12 +2,16 @@ using Elyspio.Utils.Telemetry;
 using System.Linq.Expressions;
 using AnimeTracker.Abstractions.Interfaces.Adapters;
 using Hangfire;
+using Hangfire.States;
 using Microsoft.Extensions.Logging;
 
 namespace AnimeTracker.Adapters.Hangfire.Adapters;
 
 public class HangfireJobAdapter(ILogger<HangfireJobAdapter> logger) : IHangfireJobAdapter
 {
+	private static readonly string[] PendingStates =
+		[EnqueuedState.StateName, ProcessingState.StateName, ScheduledState.StateName, AwaitingState.StateName];
+
 	public Task Schedule(string id, Expression<Func<Task>> methodCall, string cron)
 	{
 		using var trace = logger.Trace($"{Log.F(id)} {Log.F(cron)}");
@@ -24,10 +28,12 @@ public class HangfireJobAdapter(ILogger<HangfireJobAdapter> logger) : IHangfireJ
 		return BackgroundJob.Enqueue(methodCall);
 	}
 
-	public void Clear(string id)
+	public bool IsPending(string id)
 	{
 		using var trace = logger.Trace($"{Log.F(id)}");
 
-		RecurringJob.RemoveIfExists(id);
+		using var connection = JobStorage.Current.GetConnection();
+
+		return PendingStates.Contains(connection.GetStateData(id)?.Name);
 	}
 }

@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AnimeTracker.Abstractions.Exceptions;
+using AnimeTracker.Abstractions.Interfaces.Adapters;
 using AnimeTracker.Abstractions.Models.Base.Dub;
 using AnimeTracker.Adapters.Crunchyroll.Configs;
 using Microsoft.Extensions.Logging;
@@ -26,13 +27,14 @@ namespace AnimeTracker.Adapters.Crunchyroll.Http;
 ///         unavailable: the caller keeps what it knew instead of reading a refusal as an empty catalogue.
 ///     </para>
 ///     <para>
-///         One request at a time, spaced out: a season is a few hundred of them, and getting the egress
+///         One request at a time across every instance, spaced out: a season is a few hundred of them, and getting the egress
 ///         address banned is the one outcome all of this exists to avoid.
 ///     </para>
 /// </summary>
 internal partial class CrunchyrollClient(
 	IHttpClientFactory httpClientFactory,
 	IOptions<CrunchyrollOptions> options,
+	IDistributedLock distributedLock,
 	TimeProvider timeProvider,
 	ILogger<CrunchyrollClient> logger
 )
@@ -165,8 +167,12 @@ internal partial class CrunchyrollClient(
 
 		try
 		{
-			var wait = _lastRequest + TimeSpan.FromMilliseconds(options.Value.RequestDelayMs) - timeProvider.GetUtcNow();
+			var delay = TimeSpan.FromMilliseconds(options.Value.RequestDelayMs);
+			var wait = _lastRequest + delay - timeProvider.GetUtcNow();
 			if (wait > TimeSpan.Zero) await Task.Delay(wait, cancellationToken);
+
+			// Every instance leaves through the same egress address: the pace is theirs together.
+			await using var turn = await distributedLock.Acquire($"platform:{DubPlatform.Crunchyroll}", delay, cancellationToken);
 
 			using var client = httpClientFactory.CreateClient(ClientName);
 			response = await client.SendAsync(request, cancellationToken);

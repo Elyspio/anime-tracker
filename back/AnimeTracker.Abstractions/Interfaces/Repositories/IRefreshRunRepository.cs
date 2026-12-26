@@ -13,9 +13,13 @@ public interface IRefreshRunRepository
 	/// <summary>Records a run accepted by the API, before any worker has picked it up.</summary>
 	Task<RefreshRunEntity> Queue(Guid runId, AnimeDate date, RefreshKind kind, DateTimeOffset now, CancellationToken cancellationToken = default);
 
+	/// <summary>Records which scheduled job does the run.</summary>
+	Task SetJob(Guid runId, string jobId, CancellationToken cancellationToken = default);
+
 	/// <summary>
-	///     Marks the run as running. Upserts, because the daily recurring job starts its own run
-	///     without ever passing through the API.
+	///     Marks the run as running, or running again: a job whose instance stopped is handed to another
+	///     one under the same run. Upserts, because the daily recurring job starts its own run without
+	///     ever passing through the API.
 	/// </summary>
 	Task Begin(Guid runId, AnimeDate date, RefreshKind kind, DateTimeOffset now, CancellationToken cancellationToken = default);
 
@@ -32,12 +36,15 @@ public interface IRefreshRunRepository
 	/// </summary>
 	Task<RefreshRunEntity?> GetActive(AnimeDate date, RefreshKind kind, CancellationToken cancellationToken = default);
 
+	/// <summary>Every run queued or running, all seasons and kinds.</summary>
+	Task<List<RefreshRunEntity>> GetActive(CancellationToken cancellationToken = default);
+
 	/// <summary>Most recent runs first, all seasons and kinds.</summary>
 	Task<List<RefreshRunEntity>> GetRecent(int limit, CancellationToken cancellationToken = default);
 
 	/// <summary>
-	///     Closes every run still marked running as <see cref="RefreshStatus.Interrupted" />. Called at
-	///     startup: the deployment runs a single replica, so no other process can own a live run.
+	///     Closes a run as <see cref="RefreshStatus.Interrupted" />, unless it moved since it was read.
+	///     Says whether it did.
 	/// </summary>
-	Task<long> MarkRunningAsInterrupted(DateTimeOffset now, CancellationToken cancellationToken = default);
+	Task<bool> Interrupt(RefreshRunEntity run, DateTimeOffset now, CancellationToken cancellationToken = default);
 }

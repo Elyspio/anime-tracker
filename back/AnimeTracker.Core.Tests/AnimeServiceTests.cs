@@ -45,7 +45,7 @@ public class AnimeServiceTests
 	{
 		var clock = new FakeTimeProvider(Now);
 
-		_service = new AnimeService(_animes, _runs, _dubMatches, _source, _dubs, _jobs, clock, NullLogger<AnimeService>.Instance);
+		_service = new AnimeService(_animes, _runs, _dubMatches, _source, _dubs, _jobs, LocalLock.Create(), clock, NullLogger<AnimeService>.Instance);
 	}
 
 	private static AnimeBase Anime(int sourceId)
@@ -115,12 +115,14 @@ public class AnimeServiceTests
 		_runs.GetActive(Summer2026, RefreshKind.Season, Arg.Any<CancellationToken>()).Returns((RefreshRunEntity?)null);
 		_runs.Queue(Arg.Any<Guid>(), Summer2026, RefreshKind.Season, Now, Arg.Any<CancellationToken>())
 			.Returns(call => Run(call.Arg<Guid>(), RefreshStatus.Queued));
+		_jobs.Enqueue(Arg.Any<Expression<Func<AnimeRefreshJob, Task>>>()).Returns("job-1");
 
 		var result = await _service.QueueRefresh(Summer2026, TestContext.Current.CancellationToken);
 
 		result.AlreadyRunning.ShouldBeFalse();
 		result.Run.Status.ShouldBe(RefreshStatus.Queued);
 		_jobs.Received(1).Enqueue(Arg.Any<Expression<Func<AnimeRefreshJob, Task>>>());
+		await _runs.Received(1).SetJob(result.Run.RunId, "job-1", Arg.Any<CancellationToken>());
 	}
 
 	[Fact]
