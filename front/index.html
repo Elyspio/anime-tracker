@@ -9,6 +9,26 @@
 		<meta name="description" content="When will every episode of this season's anime be out? A countdown per show, French dub included." />
 		<!-- Runtime config injected at deploy time (the deployment overwrites this file in wwwroot). -->
 		<script src="/conf.js"></script>
+		<!-- While a deployment rolls, this page can come from one version and its bundle be asked of the other, which has no such file: try again until both agree. -->
+		<script>
+			(() => {
+				const key = "bundle-reloads";
+				let missing = false;
+				addEventListener(
+					"error",
+					({ target }) => {
+						if (missing || !(target.src || target.href || "").includes("/assets/")) return;
+						missing = true;
+						const reloads = Number(sessionStorage.getItem(key));
+						if (reloads >= 10) return;
+						sessionStorage.setItem(key, String(reloads + 1));
+						setTimeout(() => location.reload(), 2000);
+					},
+					true
+				);
+				addEventListener("load", () => missing || sessionStorage.removeItem(key));
+			})();
+		</script>
 	</head>
 	<body>
 		<div id="root"></div>
